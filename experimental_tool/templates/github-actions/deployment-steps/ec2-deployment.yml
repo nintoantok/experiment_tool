@@ -1,0 +1,68 @@
+      - name: Deploy to EC2 via SSM
+        env:
+          IMAGE_URI: $${{ steps.build-image.outputs.image }}
+        run: |
+          echo "Deploying to EC2 instance: ${INSTANCE_ID}"
+          echo "Image URI: $$IMAGE_URI"
+
+          # Create deployment script - use EOF without quotes to allow variable substitution
+          cat > ssm-commands.json << EOF
+          {
+            "commands": [
+${DEPLOYMENT_SCRIPT}
+            ]
+          }
+          EOF
+
+          # Send command via SSM
+          COMMAND_ID=$$(aws ssm send-command \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file://ssm-commands.json \
+            --region ${AWS_REGION} \
+            --output text \
+            --query "Command.CommandId")
+
+          echo "SSM Command ID: $$COMMAND_ID"
+
+          # Wait for command to complete with status polling
+          echo "Waiting for deployment to complete..."
+          for i in {1..60}; do
+            STATUS=$$(aws ssm get-command-invocation \
+              --command-id $$COMMAND_ID \
+              --instance-id ${INSTANCE_ID} \
+              --region ${AWS_REGION} \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Status: $$STATUS"
+
+            if [ "$$STATUS" == "Success" ] || [ "$$STATUS" == "Failed" ]; then
+              break
+            fi
+
+            sleep 5
+          done
+
+          # Get command output
+          echo "=== Deployment Output ==="
+          aws ssm get-command-invocation \
+            --command-id $$COMMAND_ID \
+            --instance-id ${INSTANCE_ID} \
+            --region ${AWS_REGION} \
+            --output text \
+            --query "StandardOutputContent"
+
+          # Check if deployment failed
+          if [ "$$STATUS" == "Failed" ]; then
+            echo "=== Error Output ==="
+            aws ssm get-command-invocation \
+              --command-id $$COMMAND_ID \
+              --instance-id ${INSTANCE_ID} \
+              --region ${AWS_REGION} \
+              --output text \
+              --query "StandardErrorContent"
+            exit 1
+          fi
+
+          echo "✅ EC2 deployment completed successfully"

@@ -1,0 +1,78 @@
+      - name: Render Amazon ECS task definition
+        id: render-task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ${TASK_DEFINITION_FILE}
+          container-name: ${SERVICE_NAME}
+          image: $${{ steps.build-image.outputs.image }}
+
+      - name: Check if ECS service exists
+        id: check-service
+        run: |
+          echo "Checking if ECS service exists: ${ECS_SERVICE}"
+          SERVICE_STATUS=$$(aws ecs describe-services \
+            --cluster ${ECS_CLUSTER} \
+            --services ${ECS_SERVICE} \
+            --region $${{ env.AWS_REGION }} \
+            --query 'services[0].status' \
+            --output text 2>/dev/null || echo "MISSING")
+
+          # Handle None/null/INACTIVE status (service doesn't exist or is not usable)
+          # INACTIVE services cannot be updated, so treat them as MISSING
+          if [ "$$SERVICE_STATUS" == "None" ] || [ "$$SERVICE_STATUS" == "MISSING" ] || [ "$$SERVICE_STATUS" == "INACTIVE" ]; then
+            SERVICE_STATUS="MISSING"
+          fi
+
+          echo "Service status: $$SERVICE_STATUS"
+          echo "status=$$SERVICE_STATUS" >> $$GITHUB_OUTPUT
+
+      - name: Register task definition
+        id: register-task-def
+        run: |
+          echo "Registering task definition..."
+          TASK_DEF_ARN=$$(aws ecs register-task-definition \
+            --cli-input-json file://$${{ steps.render-task-def.outputs.task-definition }} \
+            --region $${{ env.AWS_REGION }} \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "Task definition ARN: $$TASK_DEF_ARN"
+          echo "arn=$$TASK_DEF_ARN" >> $$GITHUB_OUTPUT
+
+      - name: Create ECS service (if not exists)
+        if: steps.check-service.outputs.status == 'MISSING'
+        run: |
+          echo "Creating new ECS service: ${ECS_SERVICE}"
+          aws ecs create-service \
+            --cluster ${ECS_CLUSTER} \
+            --service-name ${ECS_SERVICE} \
+            --task-definition $${{ steps.register-task-def.outputs.arn }} \
+            --desired-count 1 \
+            --launch-type ${LAUNCH_TYPE} \
+            --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SECURITY_GROUPS}]${ASSIGN_PUBLIC_IP}}" \
+            --region $${{ env.AWS_REGION }}
+
+          echo "✅ Service created successfully"
+
+      - name: Update ECS service (if exists)
+        if: steps.check-service.outputs.status != 'MISSING'
+        run: |
+          echo "Updating existing ECS service: ${ECS_SERVICE}"
+          aws ecs update-service \
+            --cluster ${ECS_CLUSTER} \
+            --service ${ECS_SERVICE} \
+            --task-definition $${{ steps.register-task-def.outputs.arn }} \
+            --force-new-deployment \
+            --region $${{ env.AWS_REGION }}
+
+          echo "✅ Service updated successfully"
+
+      - name: Wait for service stability
+        run: |
+          echo "Waiting for service to stabilize..."
+          aws ecs wait services-stable \
+            --cluster ${ECS_CLUSTER} \
+            --services ${ECS_SERVICE} \
+            --region $${{ env.AWS_REGION }}
+
+          echo "✅ Service is stable and running"
